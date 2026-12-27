@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import http.client
 import shutil
 import sys
-import urllib.error
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -15,7 +17,6 @@ import pwndbg.commands
 import pwndbg.dbg_mod
 import pwndbg.dintegration
 import pwndbg.lib.config
-import pwndbg.lib.tempfile
 from pwndbg import color
 from pwndbg.color import message
 from pwndbg.commands import CommandCategory
@@ -23,12 +24,12 @@ from pwndbg.commands import CommandCategory
 # ========= Version / Installation code =========
 
 # Bump me if needed.
-# (This will trigger check_decomp2dbg_version_bumped())
 d2d_required_major, d2d_required_minor, d2d_required_fix = 3, 14, 0
 
 d2d_required_version_str: str = f"{d2d_required_major}.{d2d_required_minor}.{d2d_required_fix}"
 
-d2d_cache_dir: Path = Path(pwndbg.lib.tempfile.cachedir("d2d"))
+ghidra_d2d_revision = "344ed9f06c6314d5701a1097b7b1e032a9eae8e1"
+ghidra_script_sha256 = "8f5c2c45a45296e0a907ae8f376bb5c027cd7079c1b76b338ba0ce6530b0e039"
 
 
 def decomp2dbg_not_installed_message() -> None:
@@ -40,9 +41,7 @@ def decomp2dbg_not_installed_message() -> None:
     print(
         "(If the version of decomp2dbg in your distro is outdated, complain to them. If our version is outdated, complain to us.)"
     )
-    print(
-        "If you're using Pwndbg installed from source, run `uv sync --extra decomp2dbg --inexact`."
-    )
+    print("If you installed Pwndbg from source, run `uv sync --inexact` in the Pwndbg directory.")
 
 
 def decomp2dbg_path() -> Path:
@@ -64,7 +63,13 @@ def check_decomp2dbg_version() -> bool:
     Returns True if the version is supported, prints an error message
     and returns False otherwise.
     """
-    import decomp2dbg
+    try:
+        import decomp2dbg
+    except ModuleNotFoundError as e:
+        if e.name != "decomp2dbg":
+            raise
+        decomp2dbg_not_installed_message()
+        return False
 
     ver_arr: list[str] = decomp2dbg.__version__.split(".")
     major: int = int(ver_arr[0])
@@ -87,51 +92,6 @@ This should only be possible if you installed Pwndbg through a package manager. 
 """
     print(msg)
     return False
-
-
-def check_outdated_ghidra_plugin() -> bool:
-    """
-    Check if the user likely has an outdated version of the ghidra plugin.
-
-    Tell them to update if yes and return False. If everything is up to date return True.
-
-    This should only be checked if (decompiler_host == "localhost").
-    """
-    version_path: Path = d2d_cache_dir / "ghidra_plugin_version"
-    if not version_path.exists():
-        # The user has not installed the ghidra plugin yet.
-        print(message.error("Ghidra plugin not installed."))
-        print(f"(The file {version_path} does not exist)")
-        return False
-
-    # Note that we only save the "required version" to this file, because thats the only
-    # thing that matters to us.
-    version_spec = version_path.read_text().strip()
-    if version_spec == d2d_required_version_str:
-        # The version is the same i.e. we haven't bumped the required version since the
-        # user installed the plugin with `di install ghidra`.
-        return True
-
-    # The plugin is outdated.
-    print(
-        message.error("Ghidra plugin outdated. ")
-        + f"You have version {version_spec} but required is {d2d_required_version_str}."
-    )
-    print("Please run `di install ghidra`.")
-    return False
-
-
-def ghidra_decomp2dbg_version() -> None:
-    """
-    Save the required decomp2dbg version to a known file.
-    """
-    version_path: Path = d2d_cache_dir / "version"
-
-    just_in_case: str = version_path.read_text().strip()
-    if just_in_case == "fine":
-        return
-
-    version_path.write_text(d2d_required_version_str)
 
 
 def print_d2d_version() -> None:
@@ -262,61 +222,49 @@ def install_angr_plugin() -> None:
 
 
 def install_ghidra_plugin() -> None:
-    print("Installing the Ghidra decompiler plugin.")
-    print_d2d_version()
-
-    download_url: str = f"https://github.com/mahaloz/decomp2dbg/releases/download/v{d2d_required_version_str}/d2d-ghidra-plugin.zip"
-    download_dest: Path = d2d_cache_dir / "d2d-ghidra-plugin.zip"
-
-    print("\nSince the Ghidra extension is written in Java, we download it as already built.")
-    print(f"Downloading:\n\t{download_url}\n\t-> {download_dest}")
+    script = Path.home() / "ghidra_scripts" / "d2d_server.py"
+    url = (
+        "https://raw.githubusercontent.com/mahaloz/decomp2dbg/"
+        f"{ghidra_d2d_revision}/decomp2dbg/{script.name}"
+    )
 
     try:
-        with (
-            urllib.request.urlopen(download_url) as response,
-            open(str(download_dest), "wb") as out_file,
-        ):
-            shutil.copyfileobj(response, out_file)
-    except urllib.error.HTTPError as e:
-        print(message.error("\nHTTP Error while fetching the plugin. Aborting."))
-        print("Status code:", e.code)
-        print("Reason:", e.reason)
-        print("Response body:", e.read())
+        if script.is_symlink() or script.exists():
+            if (
+                not script.is_file()
+                or hashlib.sha256(script.read_bytes()).hexdigest() != ghidra_script_sha256
+            ):
+                print(message.error(f"{script} already exists. Move it aside and retry."))
+                return
+            print(f"Already installed: {script}")
+        else:
+            print(f"Downloading {url}")
+            with urllib.request.urlopen(url, timeout=15) as response:
+                data = response.read()
+            if hashlib.sha256(data).hexdigest() != ghidra_script_sha256:
+                print(message.error("Ghidra script checksum mismatch. Installation aborted."))
+                return
+            script.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=script.parent) as out:
+                out.write(data)
+                out.flush()
+                script.hardlink_to(out.name)
+            print(message.success(f"Installed {script}"))
+    except (OSError, http.client.HTTPException) as e:
+        print(message.error(f"Could not install {script}: {e}"))
         return
-    except urllib.error.URLError as e:
-        print(message.error("\nURL Error while fetching the plugin. Aborting."))
-        print("Reason:", e.reason)
-        return
-
-    print(message.success("Done.\n"))
-
-    print("Unfortunately, Ghidra doesn't load the plugin instantly on startup, so you ")
-    print(
-        message.notice("need to tell Ghidra to load the plugin")
-        + " by clicking [File > Install Extensions > + (top right)]"
-    )
-    print(
-        "in the Project Managment window. Then restart Ghidra. And in your project you might also need to"
-    )
-    print(
-        "[File > Configure] and enable decomp2dbg decompiler server'. Now you can start the server with "
-    )
-    print("Ctrl+Shift+D as usual.")
 
     print(
-        message.warn("\nIMPORTANT: ")
-        + "only Ghidra version 11.3.1 is supported right now, please make sure you have this version installed before loading the plugin."
+        "1. Launch Ghidra 12 or newer with <ghidra>/support/pyghidraRun.\n"
+        "2. Activate the Python environment shown by the PyGhidra launcher and run:\n"
+        "   python -m pip install https://github.com/mahaloz/decomp2dbg/archive/"
+        f"{ghidra_d2d_revision}.zip declib==4.5.0\n"
+        "   If decomp2dbg 4.0.3 was already installed, reinstall just the archive with "
+        "`--force-reinstall --no-deps` to get the stepping fix.\n"
+        "3. Restart PyGhidra, open the binary and let Ghidra analyze it.\n"
+        "4. In Window > Script Manager, double-click d2d_server.py.\n"
+        "5. Accept localhost:3662, then run `di connect` in Pwndbg."
     )
-
-    print(
-        message.warn("\nIMPORTANT: ")
-        + "Because the Ghidra plugin is not shipped compiled in the decomp2dbg python package, there is no symlink"
-    )
-    print("and " + message.warn("the plugin will not be automatically updated.\n"))
-
-    version_path: Path = d2d_cache_dir / "ghidra_plugin_version"
-    version_path.write_text(d2d_required_version_str)
-    print(f"Saved current required version ({d2d_required_version_str}) (to {version_path}).")
 
 
 def install(which_decompiler: str) -> None:
@@ -331,11 +279,12 @@ def install(which_decompiler: str) -> None:
     if str(decompiler_host) != "localhost":
         print(message.warn("decompiler-host != localhost: Why are you installing locally then?\n"))
         print("If your decompiler is on another machine, you also need to install the decompiler")
-        print("plugin on that machine. Ideally you should do that using `di install` there, but")
-        print("if that's not possible (e.g. if you're using Windows there), install the correct")
-        print(
-            f"version ({d2d_required_version_str}) of decomp2dbg on its own: https://github.com/mahaloz/decomp2dbg?tab=readme-ov-file#install .\n"
-        )
+        print("plugin on that machine. Ideally you should do that using `di install` there.")
+        if which_decompiler != "ghidra":
+            print(
+                f"Otherwise install decomp2dbg {d2d_required_version_str} on its own: "
+                "https://github.com/mahaloz/decomp2dbg#install .\n"
+            )
 
         check = input("Are you sure you want to continue [y/N]: ")
         if check.lower() != "y":
@@ -343,9 +292,7 @@ def install(which_decompiler: str) -> None:
 
         print()
 
-    # If the user is not connecting to localhost, but they decided to continue regardless,
-    # then we will still enforce this check.
-    if not check_decomp2dbg_version():
+    if which_decompiler != "ghidra" and not check_decomp2dbg_version():
         return
 
     match which_decompiler:
@@ -388,10 +335,6 @@ def disconnect() -> None:
 
 
 def connect(also_sync: bool) -> None:
-    # Doesn't make sense to check the version this if the local decomp2dbg is not being used.
-    if decompiler_host == "localhost" and not check_decomp2dbg_version():
-        return
-
     if pwndbg.dintegration.manager.is_connected():
         print("Reconnecting: ", end="")
 
@@ -399,7 +342,10 @@ def connect(also_sync: bool) -> None:
 
     ok = pwndbg.dintegration.manager.connect(str(decompiler_host), int(decompiler_port))
     if ok:
-        if decompiler_host != "localhost":
+        is_ghidra = (
+            pwndbg.dintegration.manager.decompiler_id() == pwndbg.dintegration.DecompilerID.GHIDRA
+        )
+        if not is_ghidra and decompiler_host != "localhost":
             print(
                 "\nConnecting to a remote machine. "
                 + message.system("Make sure")
@@ -408,12 +354,7 @@ def connect(also_sync: bool) -> None:
             print(
                 f"of the decompiler plugin there is {message.system(d2d_required_version_str)}!\n"
             )
-        # If we are connected to localhost Ghidra, we need to check that the plugin version is fine.
-        elif (
-            pwndbg.dintegration.manager.decompiler_id() == pwndbg.dintegration.DecompilerID.GHIDRA
-            and not check_outdated_ghidra_plugin()
-        ):
-            print(message.error("Disconnecting.."))
+        elif not is_ghidra and not check_decomp2dbg_version():
             pwndbg.dintegration.manager.disconnect()
             return
 
@@ -427,7 +368,9 @@ def connect(also_sync: bool) -> None:
         return
 
     print(message.error("Failed connecting."))
-    print(message.hint("Did you open the connection in the decompiler? (Ctrl+Shift+D)"))
+    print(message.hint("Did you start the server in the decompiler?"))
+    print(message.hint("In PyGhidra, double-click d2d_server.py in Window > Script Manager."))
+    print(message.hint("In IDA or Binary Ninja, press Ctrl+Shift+D."))
     print(
         message.hint(
             "(The appropriate decompiler plugin must be installed, see `di install --help`)"
@@ -897,31 +840,25 @@ def decompiler_integration(
     binary_addr: int = -1,
     binary_path: str = "",
 ) -> None:
-    # decomp2dbg is an optional dependancy for now, so we check for it.
-    try:
-        match command:
-            case "connect" | "c":
-                connect(also_sync=True)
-            case "disconnect" | "d":
-                disconnect()
-            case "sync" | "s":
-                sync(fail_quietly=False)
-            case "jump" | "j":
-                jump(jump_addr)
-            case "install":
-                install(install_sub)
-            case "decomp":
-                print(message.notice("Just use the `decomp` command."))
-            case "list" | "l":
-                list_(list_all)
-            case "setbase":
-                setbase(binary_addr)
-            case "setpath":
-                setpath(binary_path)
-    except ModuleNotFoundError as e:
-        if e.name != "decomp2dbg":
-            raise e
-        decomp2dbg_not_installed_message()
+    match command:
+        case "connect" | "c":
+            connect(also_sync=True)
+        case "disconnect" | "d":
+            disconnect()
+        case "sync" | "s":
+            sync(fail_quietly=False)
+        case "jump" | "j":
+            jump(jump_addr)
+        case "install":
+            install(install_sub)
+        case "decomp":
+            print(message.notice("Just use the `decomp` command."))
+        case "list" | "l":
+            list_(list_all)
+        case "setbase":
+            setbase(binary_addr)
+        case "setpath":
+            setpath(binary_path)
 
 
 # ========= End of decompiler-integration command handling =========
