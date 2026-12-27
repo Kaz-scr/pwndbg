@@ -197,6 +197,10 @@ class DecompilerConnection:
 
         self._find_binary_addr(print_failure=True)
 
+    @property
+    def is_pyghidra(self) -> bool:
+        return self.versions["name"] == "ghidra" and self.versions.get("version") == "pyhidra"
+
     def _find_binary_addr(self, print_failure: bool = False) -> None:
         if manual_binary_address != -1:
             # The user hardcoded the binary base address via `di setbase`.
@@ -320,9 +324,16 @@ class DecompilerConnection:
             # Assuming all the other fields are as well
             return None
 
+        curr_line = answer["curr_line"]
+        if self.is_pyghidra:
+            if curr_line is None:
+                curr_line = -1
+            elif curr_line > 1:
+                curr_line -= 1
+
         return FuncDecompilationResult(
             decompilation=answer["decompilation"],
-            curr_line=answer["curr_line"],
+            curr_line=curr_line,
             func_name=answer["func_name"],
         )
 
@@ -365,6 +376,8 @@ class DecompilerConnection:
             name = rvar["name"]
             type_ = rvar["type"]
             reg_name = rvar["reg_name"]
+            if self.is_pyghidra and re.fullmatch(r"arg[0-9]+", reg_name):
+                continue
             reg_vars.append(RegisterVariable(name=name, type=type_, reg_name=reg_name))
 
         return FuncVariables(stack_vars=stack_vars, reg_vars=reg_vars)
